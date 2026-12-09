@@ -1,0 +1,44 @@
+# Cambro configuration (~/.config/cambro/cambro.toml)
+
+[general]
+output_dir = ""                # Empty defaults to the user's Movies/Cambro folder (or set e.g. "./recordings")
+container = "mp4"              # "mp4" | "mov"
+codec = "hevc"                 # "hevc" | "h264"
+fps = 60
+shows_cursor = true
+show_mouse_clicks = true
+separate_audio_tracks = true   # Track 1/2 split via mixesAudioWithMicrophone = false
+replay_buffer_enabled = true   # Rolling 15s SCClipBufferingOutput instant replay
+write_events_sidecar = true    # Writes <recording>.events.jsonl
+
+[post]
+auto_transcribe = false        # Run on-device ANE SpeechAnalyzer -> .srt
+caption_format = "srt"         # "srt" | "vtt"
+smart_slug_filename = false    # Use on-device SystemLanguageModel to slugify title
+run_user_hooks = true          # Execute ~/.config/cambro/hooks/* on finalize
+heylook_endpoint = ""          # Optional local heylook server (e.g. "http://localhost:8000")
+
+[[scenes]]
+id = "quick-display"
+name = "Quick Display"
+capture_system_audio = true
+capture_microphone = true
+separate_audio_tracks = true
+video_source = "primary_display"
+
+[[scenes]]
+id = "clean-demo"
+name = "Clean Demo (No Mic)"
+capture_system_audio = true
+capture_microphone = false
+separate_audio_tracks = false
+video_source = "primary_display"
+
+[[scenes]]
+id = "pip-studio"
+name = "Display + Camera PiP (Gear 2 Metal)"
+capture_system_audio = true
+capture_microphone = true
+separate_audio_tracks = true
+video_source = "primary_display_plus_camera"
+filter_shader = "rounded_shadow"
