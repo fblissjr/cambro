@@ -82,7 +82,7 @@ struct CambroCLI {
             case "scenes":
                 try runScenes(args: rest)
             case "status":
-                try runStatus()
+                try runStatus(args: rest)
             case "record":
                 try await runRecord(args: rest)
             case "stop":
@@ -149,6 +149,15 @@ struct CambroCLI {
 
     private static func runDevices(args: [String]) async {
         let summary = await ShareableContentCatalog.probe(includeWindows: true)
+        if args.contains("--json") {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(summary),
+               let json = String(data: data, encoding: .utf8) {
+                print(json)
+            }
+            return
+        }
         print("Displays (\(summary.displays.count)):")
         for d in summary.displays {
             print("  - id=\(d.id)  \(d.width)x\(d.height)")
@@ -170,8 +179,40 @@ struct CambroCLI {
         }
     }
 
+    private struct SceneJSONItem: Codable {
+        let id: String
+        let name: String
+        let gear: ExecutionGear
+        let reasons: [String]
+        let captures_system_audio: Bool
+        let captures_microphone: Bool
+        let separate_audio_tracks: Bool
+        let scene: SceneSpec
+    }
+
     private static func runScenes(args: [String]) throws {
         let config = try CambroConfig.loadOrDefault()
+        if args.contains("--json") {
+            let items: [SceneJSONItem] = config.scenes.map { rawScene in
+                let scene = rawScene.applyingCascade(from: config.general)
+                let decision = SceneGearRouter.evaluate(scene)
+                return SceneJSONItem(
+                    id: scene.id,
+                    name: scene.name,
+                    gear: decision.gear,
+                    reasons: decision.reasons,
+                    captures_system_audio: scene.capturesSystemAudio,
+                    captures_microphone: scene.capturesMicrophone,
+                    separate_audio_tracks: scene.separateAudioTracks,
+                    scene: scene
+                )
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(items)
+            print(String(data: data, encoding: .utf8) ?? "[]")
+            return
+        }
         for rawScene in config.scenes {
             let scene = rawScene.applyingCascade(from: config.general)
             let decision = SceneGearRouter.evaluate(scene)
@@ -182,14 +223,36 @@ struct CambroCLI {
         }
     }
 
-    private static func runStatus() throws {
+    private static func runStatus(args: [String]) throws {
+        let wantsJSON = args.contains("--json")
         guard UnixSocketControlClient.isDaemonReachable() else {
-            print("state: idle (Cambro.app daemon is not running)")
+            if wantsJSON {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(DaemonStatusSnapshot())
+                print(String(data: data, encoding: .utf8) ?? "{}")
+            } else {
+                print("state: idle (Cambro.app daemon is not running)")
+            }
             return
         }
         let resp = try UnixSocketControlClient.send(ControlRequest(action: .status))
         guard let s = resp.status else {
-            print("state: unknown")
+            if wantsJSON {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(DaemonStatusSnapshot())
+                print(String(data: data, encoding: .utf8) ?? "{}")
+            } else {
+                print("state: unknown")
+            }
+            return
+        }
+        if wantsJSON {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(s)
+            print(String(data: data, encoding: .utf8) ?? "{}")
             return
         }
         print("state          : \(s.state.rawValue)")
@@ -402,9 +465,9 @@ struct CambroCLI {
 
         Usage:
           cambro doctor [--json]
-          cambro devices
-          cambro scenes
-          cambro status
+          cambro devices [--json]
+          cambro scenes [--json]
+          cambro status [--json]
           cambro record [--scene <id>] [--window <id>] [--region x,y,w,h] [--duration <s>] [--no-mic] [--no-system-audio] [--out <path>] [--headless]
           cambro stop
           cambro marker "<note>"

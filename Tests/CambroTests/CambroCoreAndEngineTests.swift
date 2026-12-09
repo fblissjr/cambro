@@ -869,4 +869,35 @@ struct CambroCoreAndEngineTests {
         let decoded = try CambroTOMLCodec.parse(encoded)
         #expect(decoded.general.countdownSeconds == 3)
     }
+
+    @Test("cambro.example.toml parses cleanly and routes expected gears")
+    func exampleTOMLConfigContract() throws {
+        let exampleURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("cambro.example.toml")
+        let rawText = try String(contentsOf: exampleURL, encoding: .utf8)
+        let parsed = try CambroTOMLCodec.parse(rawText)
+
+        #expect(parsed.scenes.count == 3)
+        #expect(parsed.general.countdownSeconds == 0)
+
+        let quick = parsed.scene(id: "quick-display").applyingCascade(from: parsed.general)
+        #expect(SceneGearRouter.evaluate(quick).gear == .directRecordingOutput)
+
+        let clean = parsed.scene(id: "clean-demo").applyingCascade(from: parsed.general)
+        #expect(SceneGearRouter.evaluate(clean).gear == .directRecordingOutput)
+        #expect(clean.separateAudioTracks == false)
+
+        let pip = parsed.scene(id: "pip-studio").applyingCascade(from: parsed.general)
+        #expect(SceneGearRouter.evaluate(pip).gear == .metalCompositor)
+        #expect(pip.videoSources.count == 2)
+        #expect(pip.audioBuses.contains {
+            if case .processTapExclude(let ids) = $0.kind {
+                return ids.contains("com.spotify.client")
+            }
+            return false
+        })
+    }
 }

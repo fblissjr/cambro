@@ -1,44 +1,117 @@
 # Cambro configuration (~/.config/cambro/cambro.toml)
+# Unset per-scene options inherit from [general] (Null-Means-Cascade).
 
 [general]
-output_dir = ""                # Empty defaults to the user's Movies/Cambro folder (or set e.g. "./recordings")
+output_dir = ""                # Empty defaults to your user Movies/Cambro folder (or set e.g. "./recordings")
 container = "mp4"              # "mp4" | "mov"
-codec = "hevc"                 # "hevc" | "h264"
+codec = "hevc"                 # "hevc" | "h264" | "proRes422" | "proRes4444" (ProRes auto-routes to Gear 2 .mov)
 fps = 60
 shows_cursor = true
 show_mouse_clicks = true
-separate_audio_tracks = true   # Track 1/2 split via mixesAudioWithMicrophone = false
-replay_buffer_enabled = true   # Rolling 15s SCClipBufferingOutput instant replay
-write_events_sidecar = true    # Writes <recording>.events.jsonl
+separate_audio_tracks = true   # Gear 1: isolated system + mic; Gear 2: Track 0 Master Mix + Tracks 1..N stems
+replay_buffer_enabled = true   # Rolling 15s SCClipBufferingOutput instant replay (Gear 1 & Gear 2)
+write_events_sidecar = true    # Writes <recording>.events.jsonl telemetry sidecar
+countdown_seconds = 0          # Optional pre-roll countdown (0..10 seconds)
 
 [post]
-auto_transcribe = false        # Run on-device ANE SpeechAnalyzer -> .srt
+auto_transcribe = false        # Run on-device ANE SpeechAnalyzer -> .srt / .vtt
 caption_format = "srt"         # "srt" | "vtt"
-smart_slug_filename = false    # Use on-device SystemLanguageModel to slugify title
+smart_slug_filename = false    # Use on-device SystemLanguageModel to slugify filename from markers
 run_user_hooks = true          # Execute ~/.config/cambro/hooks/* on finalize
-heylook_endpoint = ""          # Optional local heylook server (e.g. "http://localhost:8000")
+heylook_endpoint = ""          # Optional local heylook server (e.g. "http://localhost:8000") -> .summary.md
 
+# --- Gear 1: Direct hardware ScreenCaptureKit fast-path (VFR, zero GPU copy) ---
 [[scenes]]
 id = "quick-display"
 name = "Quick Display"
-capture_system_audio = true
-capture_microphone = true
-separate_audio_tracks = true
-video_source = "primary_display"
 
+[[scenes.video_sources]]
+id = "main-screen"
+label = "Primary Display"
+kind = "primary_display"
+layout_csv = "0.0000,0.0000,1.0000,1.0000"
+z_index = 0
+corner_radius = 0.0
+enabled = true
+
+[[scenes.audio_buses]]
+id = "sys-audio"
+label = "System Audio"
+kind = "system_audio"
+gain_db = 0.0
+muted = false
+
+[[scenes.audio_buses]]
+id = "mic-audio"
+label = "Default Microphone"
+kind = "microphone"
+gain_db = 0.0
+muted = false
+
+# --- Gear 1: Clean demo without microphone ---
 [[scenes]]
 id = "clean-demo"
 name = "Clean Demo (No Mic)"
-capture_system_audio = true
-capture_microphone = false
 separate_audio_tracks = false
-video_source = "primary_display"
 
+[[scenes.video_sources]]
+id = "clean-screen"
+label = "Primary Display"
+kind = "primary_display"
+layout_csv = "0.0000,0.0000,1.0000,1.0000"
+z_index = 0
+corner_radius = 0.0
+enabled = true
+
+[[scenes.audio_buses]]
+id = "clean-sys"
+label = "System Audio"
+kind = "system_audio"
+gain_db = 0.0
+muted = false
+
+# --- Gear 2: Zero-copy Metal compositor + Camera PiP + CoreAudio CATap exclusion ---
 [[scenes]]
 id = "pip-studio"
 name = "Display + Camera PiP (Gear 2 Metal)"
-capture_system_audio = true
-capture_microphone = true
-separate_audio_tracks = true
-video_source = "primary_display_plus_camera"
-filter_shader = "rounded_shadow"
+
+[[scenes.video_sources]]
+id = "pip-screen"
+label = "Primary Display"
+kind = "primary_display"
+layout_csv = "0.0000,0.0000,1.0000,1.0000"
+z_index = 0
+corner_radius = 0.0
+enabled = true
+
+[[scenes.video_sources]]
+id = "pip-cam"
+label = "Camera PiP"
+kind = "camera"
+layout_csv = "0.7400,0.7200,0.2300,0.2400"
+z_index = 10
+corner_radius = 24.0
+enabled = true
+
+[[scenes.audio_buses]]
+id = "tap-no-music"
+label = "System Audio (Exclude Music)"
+kind = "process_tap_exclude"
+bundle_ids = ["com.spotify.client", "com.apple.Music"]
+gain_db = 0.0
+muted = false
+
+[[scenes.audio_buses]]
+id = "pip-mic"
+label = "Default Microphone"
+kind = "microphone"
+gain_db = 0.0
+muted = false
+
+[[scenes.filters]]
+id = "frame-polish"
+label = "Rounded Shadow"
+kind = "rounded_shadow"
+corner_radius = 18.0
+padding = 24.0
+enabled = true
