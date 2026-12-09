@@ -124,6 +124,7 @@ public enum CoreAudioProcessTapError: LocalizedError, Sendable {
 /// Native macOS 26/27 zero-driver per-application CoreAudio process tap (`CATapDescription` + private `AudioHardwareAggregateDevice`).
 public final class CoreAudioProcessTapCapturer: AudioSourceNode, @unchecked Sendable {
     public typealias SampleCallback = @Sendable (CMReadySampleBuffer<CMSampleBuffer.DynamicContent>, Float) -> Void
+    public typealias NormalizedPacketCallback = @Sendable (NormalizedAudioPacket) -> Void
 
     public let id: String
     public let label: String
@@ -131,6 +132,7 @@ public final class CoreAudioProcessTapCapturer: AudioSourceNode, @unchecked Send
     public let isExclusive: Bool
     public let gainDB: Double
     private let onAudioSample: SampleCallback
+    private let onNormalizedPacket: NormalizedPacketCallback?
 
     private let lock = NSLock()
     private let ioQueue: DispatchQueue
@@ -144,7 +146,8 @@ public final class CoreAudioProcessTapCapturer: AudioSourceNode, @unchecked Send
         bundleIDs: [String],
         isExclusive: Bool,
         gainDB: Double = 0.0,
-        onAudioSample: @escaping SampleCallback
+        onAudioSample: @escaping SampleCallback,
+        onNormalizedPacket: NormalizedPacketCallback? = nil
     ) {
         self.id = id
         self.label = label
@@ -152,6 +155,7 @@ public final class CoreAudioProcessTapCapturer: AudioSourceNode, @unchecked Send
         self.isExclusive = isExclusive
         self.gainDB = gainDB
         self.onAudioSample = onAudioSample
+        self.onNormalizedPacket = onNormalizedPacket
         self.ioQueue = DispatchQueue(label: "com.cambro.coreaudio.tap.\(id)", qos: .userInteractive)
     }
 
@@ -207,49 +211,31 @@ public final class CoreAudioProcessTapCapturer: AudioSourceNode, @unchecked Send
 
         let linearGain = Float(pow(10.0, gainDB / 20.0))
         let callback = onAudioSample
+        let packetCallback = onNormalizedPacket
         let capturedFormat = tapFormat
         var procID: AudioDeviceIOProcID?
 
         let rc = AudioDeviceCreateIOProcIDWithBlock(&procID, createdAgg.id, ioQueue) { _, inInputData, inInputTime, _, _ in
             let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
-            guard let firstBuf = abl.first, let rawPtr = firstBuf.mData, firstBuf.mDataByteSize > 0 else {
-                return
-            }
-
-            let byteCount = Int(firstBuf.mDataByteSize)
-            var pcmData = Data(bytes: rawPtr, count: byteCount)
-            var dbFS: Float = -96.0
-
-            let isFloat = (capturedFormat.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-            if isFloat {
-                pcmData.withUnsafeMutableBytes { rawMut in
-                    let floats = rawMut.bindMemory(to: Float.self)
-                    if abs(linearGain - 1.0) > 0.001 {
-                        for idx in 0..<floats.count {
-                            floats[idx] = max(-1.0, min(1.0, floats[idx] * linearGain))
-                        }
-                    }
-                    dbFS = PCMReadySampleBufferBuilder.computeFloat32RMSDBFS(
-                        UnsafeBufferPointer(start: floats.baseAddress, count: floats.count)
-                    )
-                }
-            }
-
-            let bytesPerFrame = max(1, Int(capturedFormat.mBytesPerFrame))
-            let frameCount = CMItemCount(byteCount / bytesPerFrame)
             let hostTime = inInputTime.pointee.mHostTime
             let pts = hostTime > 0
                 ? CMClock.convertSystemUnitsToHostTime(hostTime)
                 : CMClockGetTime(CMClock.hostTimeClock)
 
-            var localASBD = capturedFormat
-            if let readyBuf = PCMReadySampleBufferBuilder.makePCMReadySampleBuffer(
-                asbd: &localASBD,
-                interleavedData: pcmData,
-                frameCount: frameCount,
-                pts: pts
-            ) {
-                callback(readyBuf, dbFS)
+            guard let packet = AudioPCMNormalizer.extractInterleavedFloat32Stereo(
+                from: abl,
+                asbd: capturedFormat,
+                frameCountHint: nil,
+                pts: pts,
+                targetSampleRate: 48_000,
+                linearGain: linearGain
+            ) else {
+                return
+            }
+
+            packetCallback?(packet)
+            if let readyBuf = packet.makeReadySampleBuffer() {
+                callback(readyBuf, packet.rmsDBFS)
             }
         }
 

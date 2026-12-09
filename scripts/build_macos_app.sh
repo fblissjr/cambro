@@ -34,6 +34,9 @@ cp "$BIN_DIR/CambroMacApp" "$APP_BUNDLE/Contents/MacOS/CambroMacApp"
 cp "$BIN_DIR/cambro" "$APP_BUNDLE/Contents/MacOS/cambro"
 chmod +x "$APP_BUNDLE/Contents/MacOS/CambroMacApp" "$APP_BUNDLE/Contents/MacOS/cambro"
 
+echo "Generating AppIcon.icns..."
+bash "$SCRIPT_DIR/make_icns.sh" "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$APP_BUNDLE/Contents/Resources"
+
 cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -43,6 +46,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<'PLIST'
   <string>en</string>
   <key>CFBundleExecutable</key>
   <string>CambroMacApp</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>com.cambro.app</string>
   <key>CFBundleInfoDictionaryVersion</key>

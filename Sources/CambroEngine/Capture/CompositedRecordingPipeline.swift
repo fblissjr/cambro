@@ -341,7 +341,13 @@ private final class CameraLayerCapturer: NSObject, AVCaptureVideoDataOutputSampl
     }
 }
 
-private final class Gear2StreamOutputReceiver: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+private final class Gear2StreamOutputReceiver: NSObject, SCStreamOutput, SCStreamDelegate, SCClipBufferingOutputDelegate, @unchecked Sendable {
+    struct AudioRouting: Sendable {
+        let mixerSourceIndex: Int
+        let stemTrackIndex: Int?
+        let linearGain: Float
+    }
+
     private let compositor: MetalCompositor
     private let assetWriter: CompositedAssetWriter
     private let scene: SceneSpec
@@ -349,8 +355,9 @@ private final class Gear2StreamOutputReceiver: NSObject, SCStreamOutput, SCStrea
     private let canvasHeight: Int
     private let cameraCapturers: [CameraLayerCapturer]
     private let registeredNodes: [String: any VideoFilterNode]
-    private let systemAudioTrackIndex: Int?
-    private let micAudioTrackIndex: Int?
+    private let masterMixer: Gear2AudioMasterMixer?
+    private let systemAudioRouting: AudioRouting?
+    private let micAudioRouting: AudioRouting?
     private let eventWriter: EventTrackWriter?
     private let onAudioPeakDB: @Sendable (Double) -> Void
 
@@ -365,8 +372,9 @@ private final class Gear2StreamOutputReceiver: NSObject, SCStreamOutput, SCStrea
         canvasHeight: Int,
         cameraCapturers: [CameraLayerCapturer],
         registeredNodes: [String: any VideoFilterNode],
-        systemAudioTrackIndex: Int?,
-        micAudioTrackIndex: Int?,
+        masterMixer: Gear2AudioMasterMixer?,
+        systemAudioRouting: AudioRouting?,
+        micAudioRouting: AudioRouting?,
         eventWriter: EventTrackWriter?,
         onAudioPeakDB: @escaping @Sendable (Double) -> Void
     ) {
@@ -377,8 +385,9 @@ private final class Gear2StreamOutputReceiver: NSObject, SCStreamOutput, SCStrea
         self.canvasHeight = canvasHeight
         self.cameraCapturers = cameraCapturers
         self.registeredNodes = registeredNodes
-        self.systemAudioTrackIndex = systemAudioTrackIndex
-        self.micAudioTrackIndex = micAudioTrackIndex
+        self.masterMixer = masterMixer
+        self.systemAudioRouting = systemAudioRouting
+        self.micAudioRouting = micAudioRouting
         self.eventWriter = eventWriter
         self.onAudioPeakDB = onAudioPeakDB
     }
@@ -392,12 +401,12 @@ private final class Gear2StreamOutputReceiver: NSObject, SCStreamOutput, SCStrea
         case .screen:
             handleScreenSample(sampleBuffer)
         case .audio:
-            if let idx = systemAudioTrackIndex {
-                handleAudioSample(sampleBuffer, trackIndex: idx)
+            if let routing = systemAudioRouting {
+                handleAudioSample(sampleBuffer, routing: routing)
             }
         case .microphone:
-            if let idx = micAudioTrackIndex {
-                handleAudioSample(sampleBuffer, trackIndex: idx)
+            if let routing = micAudioRouting {
+                handleAudioSample(sampleBuffer, routing: routing)
             }
         @unknown default:
             break
@@ -460,35 +469,32 @@ private final class Gear2StreamOutputReceiver: NSObject, SCStreamOutput, SCStrea
         _ = cameraHolders
     }
 
-    private func handleAudioSample(_ sampleBuffer: CMSampleBuffer, trackIndex: Int) {
-        guard CMSampleBufferIsValid(sampleBuffer) else { return }
-        let db = estimateAudioDBFS(sampleBuffer)
+    private func handleAudioSample(_ sampleBuffer: CMSampleBuffer, routing: AudioRouting) {
+        guard let packet = AudioPCMNormalizer.extractInterleavedFloat32Stereo(
+            from: sampleBuffer,
+            targetSampleRate: 48_000,
+            linearGain: routing.linearGain
+        ) else {
+            return
+        }
+        let db = Double(packet.rmsDBFS)
         onAudioPeakDB(db)
         maybeRecordAudioPeakEvent(db: db)
-        nonisolated(unsafe) let sbuf = sampleBuffer
-        let ready = CMReadySampleBuffer<CMSampleBuffer.DynamicContent>(unsafeBuffer: sbuf)
-        _ = try? assetWriter.appendAudio(ready, trackIndex: trackIndex)
-    }
 
-    private func estimateAudioDBFS(_ sampleBuffer: CMSampleBuffer) -> Double {
-        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return -96.0 }
-        var length = 0
-        var ptr: UnsafeMutablePointer<CChar>?
-        guard CMBlockBufferGetDataPointer(
-            block,
-            atOffset: 0,
-            lengthAtOffsetOut: nil,
-            totalLengthOut: &length,
-            dataPointerOut: &ptr
-        ) == kCMBlockBufferNoErr, let ptr, length >= MemoryLayout<Float>.size else {
-            return -96.0
+        if let mixer = masterMixer {
+            let mixedPackets = mixer.ingest(
+                sourceIndex: routing.mixerSourceIndex,
+                stereoSamples: packet.interleavedStereoFloat32,
+                frameCount: packet.frameCount,
+                pts: packet.pts
+            )
+            for mixed in mixedPackets {
+                _ = try? assetWriter.appendAudio(mixed, trackIndex: 0)
+            }
         }
-        let floatCount = min(length / MemoryLayout<Float>.size, 1024)
-        let floatPtr = UnsafeRawPointer(ptr).assumingMemoryBound(to: Float.self)
-        let db = PCMReadySampleBufferBuilder.computeFloat32RMSDBFS(
-            UnsafeBufferPointer(start: floatPtr, count: floatCount)
-        )
-        return Double(db)
+        if let stemTrack = routing.stemTrackIndex, let ready = packet.makeReadySampleBuffer() {
+            _ = try? assetWriter.appendAudio(ready, trackIndex: stemTrack)
+        }
     }
 
     private func maybeRecordAudioPeakEvent(db: Double) {
@@ -518,10 +524,12 @@ final class LiveGear2Session: @unchecked Sendable {
     let pixelHeight: Int
     let audioTrackCount: Int
     let startedAtDate: Date
+    let clipBufferingOutput: SCClipBufferingOutput?
 
     private let stream: SCStream
     private let assetWriter: CompositedAssetWriter
     private let outputReceiver: Gear2StreamOutputReceiver
+    private let masterMixer: Gear2AudioMasterMixer?
     private let cameraCapturers: [CameraLayerCapturer]
     private let processTapCapturers: [CoreAudioProcessTapCapturer]
     private let peakLock = NSLock()
@@ -546,36 +554,77 @@ final class LiveGear2Session: @unchecked Sendable {
 
         let compositor = try MetalCompositor()
 
-        // Plan audio stems: optional System Audio, optional Mic, plus 1 discrete track per CoreAudio Process Tap.
-        var nextTrack = 0
-        let sysTrack: Int?
-        if scene.capturesSystemAudio {
-            sysTrack = nextTrack
-            nextTrack += 1
-        } else {
-            sysTrack = nil
-        }
-
-        let micTrack: Int?
-        if scene.capturesMicrophone {
-            if scene.separateAudioTracks || sysTrack == nil {
-                micTrack = nextTrack
-                nextTrack += 1
-            } else {
-                micTrack = sysTrack
-            }
-        } else {
-            micTrack = nil
-        }
-
+        // Plan audio tracks with Track 0 Master Mix when >= 2 sources are active:
+        // - 0 sources -> 0 tracks
+        // - 1 source  -> 1 track (Track 0 normalized)
+        // - >=2 sources & !separateAudioTracks -> 1 track (Track 0 Master Mix)
+        // - >=2 sources & separateAudioTracks  -> 1 + N tracks (Track 0 Master Mix + Tracks 1..N isolated stems)
+        let sysBus = scene.audioBuses.first(where: { !$0.isMuted && $0.kind == .systemAudio })
+        let micBus = scene.audioBuses.first(where: {
+            if !$0.isMuted, case .microphone = $0.kind { return true }
+            return false
+        })
         let tapBuses = scene.audioBuses.filter { !$0.isMuted && $0.kind.requiresCustomAudioGraph }
-        var tapTrackMap: [(AudioBusSpec, Int)] = []
-        for bus in tapBuses {
-            tapTrackMap.append((bus, nextTrack))
-            nextTrack += 1
+
+        let activeSourceCount = (sysBus != nil ? 1 : 0) + (micBus != nil ? 1 : 0) + tapBuses.count
+        let useMasterMixer = activeSourceCount >= 2
+        let mixer: Gear2AudioMasterMixer? = useMasterMixer
+            ? Gear2AudioMasterMixer(sourceCount: activeSourceCount)
+            : nil
+
+        let totalTracks: Int
+        if activeSourceCount == 0 {
+            totalTracks = 0
+        } else if activeSourceCount == 1 {
+            totalTracks = 1
+        } else if scene.separateAudioTracks {
+            totalTracks = 1 + activeSourceCount
+        } else {
+            totalTracks = 1
         }
 
-        let totalTracks = nextTrack
+        var nextSourceIdx = 0
+        var nextStemTrack = useMasterMixer ? 1 : 0
+
+        let sysRouting: Gear2StreamOutputReceiver.AudioRouting?
+        if let sysBus {
+            let srcIdx = nextSourceIdx
+            nextSourceIdx += 1
+            let stemTrack: Int? = (!useMasterMixer || scene.separateAudioTracks) ? nextStemTrack : nil
+            if stemTrack != nil { nextStemTrack += 1 }
+            sysRouting = Gear2StreamOutputReceiver.AudioRouting(
+                mixerSourceIndex: srcIdx,
+                stemTrackIndex: stemTrack,
+                linearGain: Float(pow(10.0, sysBus.gainDB / 20.0))
+            )
+        } else {
+            sysRouting = nil
+        }
+
+        let micRouting: Gear2StreamOutputReceiver.AudioRouting?
+        if let micBus {
+            let srcIdx = nextSourceIdx
+            nextSourceIdx += 1
+            let stemTrack: Int? = (!useMasterMixer || scene.separateAudioTracks) ? nextStemTrack : nil
+            if stemTrack != nil { nextStemTrack += 1 }
+            micRouting = Gear2StreamOutputReceiver.AudioRouting(
+                mixerSourceIndex: srcIdx,
+                stemTrackIndex: stemTrack,
+                linearGain: Float(pow(10.0, micBus.gainDB / 20.0))
+            )
+        } else {
+            micRouting = nil
+        }
+
+        var tapPlans: [(bus: AudioBusSpec, sourceIndex: Int, stemTrackIndex: Int?)] = []
+        for bus in tapBuses {
+            let srcIdx = nextSourceIdx
+            nextSourceIdx += 1
+            let stemTrack: Int? = (!useMasterMixer || scene.separateAudioTracks) ? nextStemTrack : nil
+            if stemTrack != nil { nextStemTrack += 1 }
+            tapPlans.append((bus: bus, sourceIndex: srcIdx, stemTrackIndex: stemTrack))
+        }
+
         let writer = try CompositedAssetWriter(
             outputURL: outputURL,
             width: pixelWidth,
@@ -599,23 +648,15 @@ final class LiveGear2Session: @unchecked Sendable {
         self.audioTrackCount = totalTracks
         self.startedAtDate = Date()
         self.assetWriter = writer
+        self.masterMixer = mixer
         self.cameraCapturers = camCapturers
 
-        let peakBox = NSLock()
-        let sharedPeakPtr = UnsafeMutablePointer<Double>.allocate(capacity: 1)
-        sharedPeakPtr.initialize(to: -96.0)
-
-        // Note: store latestPeakDB via weak self callback after super/init, so we use a small Sendable box.
         final class PeakBox: @unchecked Sendable {
             let lock = NSLock()
             var db: Double = -96.0
             func update(_ v: Double) { lock.withLock { db = v } }
             func read() -> Double { lock.withLock { db } }
         }
-        sharedPeakPtr.deinitialize(count: 1)
-        sharedPeakPtr.deallocate()
-        _ = peakBox
-
         let peakState = PeakBox()
 
         let receiver = Gear2StreamOutputReceiver(
@@ -626,8 +667,9 @@ final class LiveGear2Session: @unchecked Sendable {
             canvasHeight: pixelHeight,
             cameraCapturers: camCapturers,
             registeredNodes: registeredNodes,
-            systemAudioTrackIndex: sysTrack,
-            micAudioTrackIndex: micTrack,
+            masterMixer: mixer,
+            systemAudioRouting: sysRouting,
+            micAudioRouting: micRouting,
             eventWriter: eventWriter,
             onAudioPeakDB: { db in
                 peakState.update(db)
@@ -636,10 +678,10 @@ final class LiveGear2Session: @unchecked Sendable {
         self.outputReceiver = receiver
 
         var taps: [CoreAudioProcessTapCapturer] = []
-        for (bus, trackIdx) in tapTrackMap {
+        for plan in tapPlans {
             let bundleIDs: [String]
             let isExclusive: Bool
-            switch bus.kind {
+            switch plan.bus.kind {
             case .processTapInclude(let ids):
                 bundleIDs = ids
                 isExclusive = false
@@ -649,15 +691,32 @@ final class LiveGear2Session: @unchecked Sendable {
             default:
                 continue
             }
+            let capturedSourceIndex = plan.sourceIndex
+            let capturedStemTrack = plan.stemTrackIndex
             let capturer = CoreAudioProcessTapCapturer(
-                id: bus.id,
-                label: bus.label,
+                id: plan.bus.id,
+                label: plan.bus.label,
                 bundleIDs: bundleIDs,
                 isExclusive: isExclusive,
-                gainDB: bus.gainDB,
-                onAudioSample: { readyBuf, dbFS in
+                gainDB: plan.bus.gainDB,
+                onAudioSample: { _, dbFS in
                     peakState.update(Double(dbFS))
-                    _ = try? writer.appendAudio(readyBuf, trackIndex: trackIdx)
+                },
+                onNormalizedPacket: { packet in
+                    if let mixer {
+                        let mixed = mixer.ingest(
+                            sourceIndex: capturedSourceIndex,
+                            stereoSamples: packet.interleavedStereoFloat32,
+                            frameCount: packet.frameCount,
+                            pts: packet.pts
+                        )
+                        for buf in mixed {
+                            _ = try? writer.appendAudio(buf, trackIndex: 0)
+                        }
+                    }
+                    if let stemTrack = capturedStemTrack, let ready = packet.makeReadySampleBuffer() {
+                        _ = try? writer.appendAudio(ready, trackIndex: stemTrack)
+                    }
                 }
             )
             taps.append(capturer)
@@ -670,10 +729,10 @@ final class LiveGear2Session: @unchecked Sendable {
         let audioQueue = DispatchQueue(label: "com.cambro.gear2.audio", qos: .userInteractive)
 
         try scStream.addStreamOutput(receiver, type: .screen, sampleHandlerQueue: videoQueue)
-        if sysTrack != nil {
+        if sysRouting != nil {
             try scStream.addStreamOutput(receiver, type: .audio, sampleHandlerQueue: audioQueue)
         }
-        if micTrack != nil {
+        if micRouting != nil {
             try scStream.addStreamOutput(receiver, type: .microphone, sampleHandlerQueue: audioQueue)
         }
         self.stream = scStream
@@ -689,6 +748,15 @@ final class LiveGear2Session: @unchecked Sendable {
             for tap in taps { await tap.stop() }
             throw error
         }
+
+        var attachedClip: SCClipBufferingOutput?
+        if scene.replayBufferEnabled {
+            let clip = SCClipBufferingOutput(delegate: receiver)
+            if (try? scStream.addClipBufferingOutput(clip)) != nil {
+                attachedClip = clip
+            }
+        }
+        self.clipBufferingOutput = attachedClip
 
         // Link peak box polling into latestPeakDB helper
         self.peakReader = { peakState.read() }
@@ -710,9 +778,17 @@ final class LiveGear2Session: @unchecked Sendable {
     }
 
     func stop() async throws -> CompositedRecordingSummary {
+        if let clip = clipBufferingOutput {
+            try? stream.removeClipBufferingOutput(clip)
+        }
         try? await stream.stopCapture()
         for cam in cameraCapturers { cam.stop() }
         for tap in processTapCapturers { await tap.stop() }
+        if let mixer = masterMixer {
+            for remaining in mixer.flushRemaining() {
+                _ = try? assetWriter.appendAudio(remaining, trackIndex: 0)
+            }
+        }
         return try await assetWriter.finalize()
     }
 }

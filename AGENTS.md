@@ -37,8 +37,9 @@ Operating guide and **LLM Knowledge Wiki Router** for **Cambro** (`cambro`) — 
   - Standard: `swift build` and `swift test`
   - Sandboxed scratch/cache paths:
     `GIT_CONFIG_GLOBAL=/dev/null TMPDIR=/tmp CLANG_MODULE_CACHE_PATH=/tmp/cambro-clang-cache xcrun swift test --disable-sandbox --scratch-path /tmp/cambro-build -Xswiftc -module-cache-path -Xswiftc /tmp/cambro-swift-modcache`
-- **Package `Cambro.app` with Persistent Local TCC Signing**:
-  - `./scripts/build_macos_app.sh`
+- **Package & Install `Cambro.app` with Persistent Local TCC Signing**:
+  - Build bundle + `AppIcon.icns`: `./scripts/build_macos_app.sh`
+  - Atomic install to `/Applications` + CLI symlink: `./scripts/install_macos_app.sh [--dest <dir>] [--cli-dir <dir>] [--no-cli] [--no-build] [--open]`
 - **Run `cambro` CLI**:
   - `swift run cambro doctor`
   - `swift run cambro scenes`

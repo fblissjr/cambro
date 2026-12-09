@@ -443,7 +443,7 @@ public actor CaptureSessionActor {
                 eventsSidecarPath: activeEventWriter?.fileURL.path,
                 elapsedSeconds: max(0, gear2.currentElapsedSeconds()),
                 recordedBytes: gear2.currentByteSize(),
-                replayBufferActive: false,
+                replayBufferActive: gear2.clipBufferingOutput != nil,
                 markerCount: markerCount,
                 audioPeakDB: gear2.currentPeakDB()
             )
@@ -483,6 +483,7 @@ public actor CaptureSessionActor {
         do {
             let config = configProvider()
             let scene = config.scene(id: sceneID).applyingCascade(from: config.general)
+            try await ensureMediaPermissions(for: scene)
             let (filter, streamConfig, pixelDims) = try await buildFilterAndStreamConfig(for: scene)
 
             let bridge = DirectRecordingDelegateBridge()
@@ -557,6 +558,7 @@ public actor CaptureSessionActor {
             let config = configProvider()
             let rawScene = params.adhocScene ?? config.scene(id: params.sceneID)
             let scene = rawScene.applyingCascade(from: config.general)
+            try await ensureMediaPermissions(for: scene)
             let decision = SceneGearRouter.evaluate(scene)
             let outputURL = try prepareOutputURL(explicitPath: params.outputPath, scene: scene, config: config)
             let (filter, streamConfig, pixelDims) = try await buildFilterAndStreamConfig(for: scene)
@@ -691,6 +693,7 @@ public actor CaptureSessionActor {
         #else
         let clipOutput: SCClipBufferingOutput
         let scene: SceneSpec
+        let clipGear: ExecutionGear
         let defaultDir: URL
         let fallbackWidth: Int
         let fallbackHeight: Int
@@ -699,13 +702,23 @@ public actor CaptureSessionActor {
         if state == .recording, let session = activeDirectSession, let activeClip = session.clipBufferingOutput {
             clipOutput = activeClip
             scene = session.scene
+            clipGear = .directRecordingOutput
             defaultDir = session.outputURL.deletingLastPathComponent()
             fallbackWidth = session.pixelWidth
             fallbackHeight = session.pixelHeight
             fallbackAudioTracks = session.audioTrackCount
+        } else if state == .recording, let gear2 = activeGear2Session, let activeClip = gear2.clipBufferingOutput {
+            clipOutput = activeClip
+            scene = gear2.scene
+            clipGear = .metalCompositor
+            defaultDir = gear2.outputURL.deletingLastPathComponent()
+            fallbackWidth = gear2.pixelWidth
+            fallbackHeight = gear2.pixelHeight
+            fallbackAudioTracks = gear2.audioTrackCount
         } else if state == .standbyReplay, let standby = activeStandbyReplay {
             clipOutput = standby.clipBufferingOutput
             scene = standby.scene
+            clipGear = .directRecordingOutput
             defaultDir = configProvider().general.resolvedOutputDirectoryURL
             fallbackWidth = standby.pixelWidth
             fallbackHeight = standby.pixelHeight
@@ -744,7 +757,7 @@ public actor CaptureSessionActor {
         let replayRecord = RecordingRecord(
             title: clipURL.deletingPathExtension().lastPathComponent,
             sceneID: scene.id,
-            gear: .directRecordingOutput,
+            gear: clipGear,
             mediaPath: clipURL.path,
             durationSeconds: finalDur,
             byteSize: byteSize,
@@ -912,6 +925,55 @@ public actor CaptureSessionActor {
     }
 
     #if os(macOS)
+    private func ensureMediaPermissions(for scene: SceneSpec) async throws {
+        if scene.capturesMicrophone {
+            let status = AVCaptureDevice.authorizationStatus(for: .audio)
+            switch status {
+            case .authorized:
+                break
+            case .notDetermined:
+                let granted = await AVCaptureDevice.requestAccess(for: .audio)
+                if !granted {
+                    throw CaptureEngineError.streamFailed(
+                        "Microphone permission was denied. Enable it in System Settings > Privacy & Security > Microphone or mute the microphone bus."
+                    )
+                }
+            case .denied, .restricted:
+                throw CaptureEngineError.streamFailed(
+                    "Microphone permission is denied. Enable it in System Settings > Privacy & Security > Microphone or mute the microphone bus."
+                )
+            @unknown default:
+                break
+            }
+        }
+
+        let needsCamera = scene.videoSources.contains { src in
+            guard src.isEnabled else { return false }
+            if case .camera = src.kind { return true }
+            return false
+        }
+        if needsCamera {
+            let status = AVCaptureDevice.authorizationStatus(for: .video)
+            switch status {
+            case .authorized:
+                break
+            case .notDetermined:
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                if !granted {
+                    throw CaptureEngineError.streamFailed(
+                        "Camera permission was denied. Enable it in System Settings > Privacy & Security > Camera or disable the camera PiP layer."
+                    )
+                }
+            case .denied, .restricted:
+                throw CaptureEngineError.streamFailed(
+                    "Camera permission is denied. Enable it in System Settings > Privacy & Security > Camera or disable the camera PiP layer."
+                )
+            @unknown default:
+                break
+            }
+        }
+    }
+
     private func buildFilterAndStreamConfig(
         for scene: SceneSpec
     ) async throws -> (SCContentFilter, SCStreamConfiguration, (width: Int, height: Int)) {

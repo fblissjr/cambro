@@ -692,4 +692,181 @@ struct CambroCoreAndEngineTests {
         let written = try String(contentsOf: summaryURL, encoding: .utf8)
         #expect(written.contains("Reproduced auth redirect bug."))
     }
+
+    @Test("AudioPCMNormalizer handles planar stereo 44.1kHz resampling, gain clamping, and interleaved Int16")
+    func planarAndResampledAudioNormalization() throws {
+        // 1) Planar Float32 stereo @ 44.1 kHz (441 frames -> resampled to 480 frames @ 48 kHz) with 2x gain
+        var left = [Float](repeating: 0.25, count: 441)
+        var right = [Float](repeating: -0.50, count: 441)
+
+        let planarASBD = AudioStreamBasicDescription(
+            mSampleRate: 44_100,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+
+        let ablMem = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { free(ablMem.unsafeMutablePointer) }
+
+        let packet: NormalizedAudioPacket? = left.withUnsafeMutableBytes { lRaw in
+            right.withUnsafeMutableBytes { rRaw in
+                ablMem[0] = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: UInt32(lRaw.count),
+                    mData: lRaw.baseAddress
+                )
+                ablMem[1] = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: UInt32(rRaw.count),
+                    mData: rRaw.baseAddress
+                )
+                return AudioPCMNormalizer.extractInterleavedFloat32Stereo(
+                    from: ablMem,
+                    asbd: planarASBD,
+                    frameCountHint: 441,
+                    pts: .zero,
+                    targetSampleRate: 48_000,
+                    linearGain: 2.0
+                )
+            }
+        }
+
+        let normalized = try #require(packet)
+        #expect(normalized.frameCount == 480)
+        #expect(normalized.interleavedStereoFloat32.count == 960)
+        #expect(abs(normalized.interleavedStereoFloat32[0] - 0.50) < 0.005)
+        #expect(abs(normalized.interleavedStereoFloat32[1] - (-1.0)) < 0.005)
+        #expect(normalized.rmsDBFS > -10.0)
+
+        // 2) Interleaved signed Int16 mono @ 48 kHz -> stereo Float32
+        var monoInt16 = [Int16](repeating: 16_384, count: 128) // +0.5
+        let int16ASBD = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        let monoABL = AudioBufferList.allocate(maximumBuffers: 1)
+        defer { free(monoABL.unsafeMutablePointer) }
+
+        let monoPacket: NormalizedAudioPacket? = monoInt16.withUnsafeMutableBytes { raw in
+            monoABL[0] = AudioBuffer(
+                mNumberChannels: 1,
+                mDataByteSize: UInt32(raw.count),
+                mData: raw.baseAddress
+            )
+            return AudioPCMNormalizer.extractInterleavedFloat32Stereo(
+                from: monoABL,
+                asbd: int16ASBD,
+                frameCountHint: 128,
+                pts: .zero,
+                targetSampleRate: 48_000,
+                linearGain: 1.0
+            )
+        }
+        let monoNorm = try #require(monoPacket)
+        #expect(monoNorm.frameCount == 128)
+        #expect(abs(monoNorm.interleavedStereoFloat32[0] - 0.5) < 0.005)
+        #expect(abs(monoNorm.interleavedStereoFloat32[1] - 0.5) < 0.005)
+    }
+
+    @Test("Gear2AudioMasterMixer sums dual active sources and never stalls on silent process taps")
+    func gear2MasterAudioMixerSummingAndSilentHoldoff() throws {
+        let mixer = Gear2AudioMasterMixer(
+            sourceCount: 2,
+            sampleRate: 48_000,
+            holdoffSeconds: 0.05,
+            packetFrames: 1024
+        )
+        let src0Samples = [Float](repeating: 0.25, count: 1024 * 2)
+        let src1Samples = [Float](repeating: 0.50, count: 1024 * 2)
+
+        // First source arrives within holdoff: waits briefly for peer source 1.
+        let beforePeer = mixer.ingest(
+            sourceIndex: 0,
+            stereoSamples: src0Samples,
+            frameCount: 1024,
+            pts: .zero,
+            nowUptime: 1.00
+        )
+        #expect(beforePeer.isEmpty)
+
+        // Peer source 1 arrives 10ms later: emits 1 summed packet (0.25 + 0.50 = 0.75).
+        let afterPeer = mixer.ingest(
+            sourceIndex: 1,
+            stereoSamples: src1Samples,
+            frameCount: 1024,
+            pts: .zero,
+            nowUptime: 1.01
+        )
+        #expect(afterPeer.count == 1)
+        let summedPacket = try #require(
+            afterPeer[0].withUnsafeSampleBuffer { AudioPCMNormalizer.extractInterleavedFloat32Stereo(from: $0) }
+        )
+        #expect(summedPacket.frameCount == 1024)
+        #expect(abs(summedPacket.interleavedStereoFloat32[0] - 0.75) < 0.005)
+
+        // Source 1 goes silent for > 0.05s: source 0 emits immediately without stalling.
+        let soloSamples = [Float](repeating: 0.40, count: 1024 * 2)
+        let afterHoldoff = mixer.ingest(
+            sourceIndex: 0,
+            stereoSamples: soloSamples,
+            frameCount: 1024,
+            pts: CMTime(value: 1024, timescale: 48_000),
+            nowUptime: 1.20
+        )
+        #expect(afterHoldoff.count == 1)
+        let soloPacket = try #require(
+            afterHoldoff[0].withUnsafeSampleBuffer { AudioPCMNormalizer.extractInterleavedFloat32Stereo(from: $0) }
+        )
+        #expect(abs(soloPacket.interleavedStereoFloat32[0] - 0.40) < 0.005)
+
+        // Trailing partial buffer flushes cleanly on stop().
+        let tail = [Float](repeating: 0.20, count: 256 * 2)
+        _ = mixer.ingest(
+            sourceIndex: 0,
+            stereoSamples: tail,
+            frameCount: 256,
+            pts: CMTime(value: 2048, timescale: 48_000),
+            nowUptime: 1.25
+        )
+        let flushed = mixer.flushRemaining()
+        #expect(flushed.count == 1)
+        let flushedPacket = try #require(
+            flushed[0].withUnsafeSampleBuffer { AudioPCMNormalizer.extractInterleavedFloat32Stereo(from: $0) }
+        )
+        #expect(flushedPacket.frameCount == 256)
+    }
+
+    @Test("PiP presets match bottomRightPiP and GeneralSettings.countdown_seconds round-trips in TOML")
+    func pipPresetsAndCountdownTOMLRoundTrip() throws {
+        #expect(NormalizedRect.pipRect(corner: .bottomRight, size: .medium) == .bottomRightPiP)
+
+        for corner in PiPCornerPreset.allCases {
+            for size in PiPSizePreset.allCases {
+                let rect = NormalizedRect.pipRect(corner: corner, size: size)
+                let inferred = NormalizedRect.inferPiPPreset(from: rect)
+                #expect(inferred.corner == corner)
+                #expect(inferred.size == size)
+            }
+        }
+
+        var cfg = CambroConfig()
+        cfg.general.countdownSeconds = 3
+        let encoded = CambroTOMLCodec.encode(cfg)
+        #expect(encoded.contains("countdown_seconds = 3"))
+        let decoded = try CambroTOMLCodec.parse(encoded)
+        #expect(decoded.general.countdownSeconds == 3)
+    }
 }

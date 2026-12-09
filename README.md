@@ -20,8 +20,11 @@ swift test
 # Inspect active capture & audio environment
 swift run cambro doctor
 
-# Package Cambro.app with persistent local TCC signing
+# Package Cambro.app (with AppIcon.icns & persistent local TCC signing)
 ./scripts/build_macos_app.sh
+
+# Atomically install Cambro.app into /Applications and link the cambro CLI
+./scripts/install_macos_app.sh --open
 ```
 
 See **[VISION.md](./VISION.md)**, **[AGENTS.md](./AGENTS.md)**, and **[docs/wiki/README.md](./docs/wiki/README.md)** for architecture details.

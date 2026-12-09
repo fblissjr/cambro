@@ -84,6 +84,7 @@ public struct GeneralSettings: Codable, Sendable, Equatable {
     public var separateAudioTracks: Bool
     public var replayBufferEnabled: Bool
     public var writeEventsSidecar: Bool
+    public var countdownSeconds: Int
 
     public init(
         outputDir: String = "",
@@ -94,7 +95,8 @@ public struct GeneralSettings: Codable, Sendable, Equatable {
         showMouseClicks: Bool = true,
         separateAudioTracks: Bool = true,
         replayBufferEnabled: Bool = true,
-        writeEventsSidecar: Bool = true
+        writeEventsSidecar: Bool = true,
+        countdownSeconds: Int = 0
     ) {
         self.outputDir = outputDir
         self.container = container
@@ -105,6 +107,7 @@ public struct GeneralSettings: Codable, Sendable, Equatable {
         self.separateAudioTracks = separateAudioTracks
         self.replayBufferEnabled = replayBufferEnabled
         self.writeEventsSidecar = writeEventsSidecar
+        self.countdownSeconds = min(max(countdownSeconds, 0), 10)
     }
 
     public var resolvedOutputDirectoryURL: URL {
@@ -416,6 +419,7 @@ public enum CambroTOMLCodec {
         out.append("separate_audio_tracks = \(config.general.separateAudioTracks)")
         out.append("replay_buffer_enabled = \(config.general.replayBufferEnabled)")
         out.append("write_events_sidecar = \(config.general.writeEventsSidecar)")
+        out.append("countdown_seconds = \(config.general.countdownSeconds)")
         out.append("")
         out.append("[post]")
         out.append("auto_transcribe = \(config.post.autoTranscribe)")
@@ -668,6 +672,11 @@ public enum CambroTOMLCodec {
             general.replayBufferEnabled = try requireBool(rawValue, line: line)
         case "write_events_sidecar":
             general.writeEventsSidecar = try requireBool(rawValue, line: line)
+        case "countdown_seconds":
+            guard let v = Int(rawValue) else {
+                throw CambroTOMLError.syntaxError(line: line, message: "Expected integer countdown_seconds.")
+            }
+            general.countdownSeconds = min(max(v, 0), 10)
         default:
             break
         }

@@ -17,6 +17,9 @@ final class MacAppCoordinator {
         studioController.onRecordingStateChanged = { [weak hud] snapshot in
             hud?.updateVisibility(for: snapshot)
         }
+        studioController.onTransientFeedback = { [weak hud] message in
+            hud?.showToast(message)
+        }
         studioController.onRequestInteractiveRegionCapture = { [weak self] in
             self?.beginInteractiveRegionCapture()
         }
@@ -65,7 +68,7 @@ struct CambroMacApp: App {
             CambroMenuBarContent(
                 coordinator: coordinator,
                 openStudio: {
-                    NSApp.activate(ignoringOtherApps: true)
+                    NSApp.activate()
                     openWindow(id: "studio")
                 }
             )

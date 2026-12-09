@@ -23,6 +23,44 @@ public enum VideoCodecKind: String, Codable, Sendable, CaseIterable, Equatable {
     }
 }
 
+public enum PiPCornerPreset: String, Codable, Sendable, CaseIterable, Equatable {
+    case bottomRight = "bottom_right"
+    case bottomLeft = "bottom_left"
+    case topRight = "top_right"
+    case topLeft = "top_left"
+
+    public var displayName: String {
+        switch self {
+        case .bottomRight: return "Bottom Right"
+        case .bottomLeft: return "Bottom Left"
+        case .topRight: return "Top Right"
+        case .topLeft: return "Top Left"
+        }
+    }
+}
+
+public enum PiPSizePreset: String, Codable, Sendable, CaseIterable, Equatable {
+    case small
+    case medium
+    case large
+
+    public var displayName: String {
+        switch self {
+        case .small: return "Small"
+        case .medium: return "Medium"
+        case .large: return "Large"
+        }
+    }
+
+    public var normalizedDimensions: (width: Double, height: Double) {
+        switch self {
+        case .small: return (0.17, 0.18)
+        case .medium: return (0.23, 0.24)
+        case .large: return (0.30, 0.31)
+        }
+    }
+}
+
 public struct NormalizedRect: Codable, Sendable, Equatable {
     public var x: Double
     public var y: Double
@@ -31,6 +69,55 @@ public struct NormalizedRect: Codable, Sendable, Equatable {
 
     public static let fullCanvas = NormalizedRect(x: 0, y: 0, width: 1, height: 1)
     public static let bottomRightPiP = NormalizedRect(x: 0.74, y: 0.72, width: 0.23, height: 0.24)
+
+    public static func pipRect(corner: PiPCornerPreset, size: PiPSizePreset) -> NormalizedRect {
+        let dims = size.normalizedDimensions
+        let xMargin = 0.03
+        let yMargin = 0.04
+        let x: Double
+        let y: Double
+        switch corner {
+        case .bottomRight:
+            x = 1.0 - xMargin - dims.width
+            y = 1.0 - yMargin - dims.height
+        case .bottomLeft:
+            x = xMargin
+            y = 1.0 - yMargin - dims.height
+        case .topRight:
+            x = 1.0 - xMargin - dims.width
+            y = yMargin
+        case .topLeft:
+            x = xMargin
+            y = yMargin
+        }
+        return NormalizedRect(
+            x: (x * 100.0).rounded() / 100.0,
+            y: (y * 100.0).rounded() / 100.0,
+            width: dims.width,
+            height: dims.height
+        )
+    }
+
+    public static func inferPiPPreset(from rect: NormalizedRect) -> (corner: PiPCornerPreset, size: PiPSizePreset) {
+        let isRight = (rect.x + rect.width * 0.5) >= 0.5
+        let isBottom = (rect.y + rect.height * 0.5) >= 0.5
+        let corner: PiPCornerPreset
+        switch (isRight, isBottom) {
+        case (true, true): corner = .bottomRight
+        case (false, true): corner = .bottomLeft
+        case (true, false): corner = .topRight
+        case (false, false): corner = .topLeft
+        }
+        let size: PiPSizePreset
+        if rect.width <= 0.20 {
+            size = .small
+        } else if rect.width >= 0.27 {
+            size = .large
+        } else {
+            size = .medium
+        }
+        return (corner, size)
+    }
 
     public init(x: Double, y: Double, width: Double, height: Double) {
         self.x = min(max(x, 0.0), 1.0)

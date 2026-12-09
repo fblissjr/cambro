@@ -4,9 +4,11 @@ import CambroCore
 import CambroUI
 import SwiftUI
 
-/// Non-activating, self-excluded (`sharingType = .none`) floating Liquid Glass recording HUD.
+/// Non-activating, self-excluded (`sharingType = .none`) floating Liquid Glass recording HUD & transient toast.
 public final class RecordingHUDPanelController {
     private var panel: NSPanel?
+    private var toastPanel: NSPanel?
+    private var toastDismissTask: Task<Void, Never>?
     private unowned let studioController: CambroStudioController
 
     public init(studioController: CambroStudioController) {
@@ -61,6 +63,80 @@ public final class RecordingHUDPanelController {
     public func hide() {
         panel?.orderOut(nil)
         panel = nil
+    }
+
+    public func showToast(_ message: String, durationSeconds: Double = 2.2) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+
+        let toast: NSPanel
+        if let existing = toastPanel {
+            toast = existing
+        } else {
+            let created = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 340, height: 42),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            created.isFloatingPanel = true
+            created.level = .statusBar
+            created.backgroundColor = .clear
+            created.isOpaque = false
+            created.hasShadow = false
+            created.hidesOnDeactivate = false
+            created.ignoresMouseEvents = true
+            created.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            // Critical: Exclude transient toast from ScreenCaptureKit display streams.
+            created.sharingType = .none
+            self.toastPanel = created
+            toast = created
+        }
+
+        let hosting = NSHostingView(rootView: FloatingToastView(message: trimmed))
+        let fitting = hosting.fittingSize
+        let width = min(max(180, fitting.width + 12), 520)
+        let height = max(38, fitting.height)
+        toast.contentView = hosting
+        toast.setContentSize(NSSize(width: width, height: height))
+
+        if let screen = NSScreen.main ?? NSScreen.screens.first {
+            let visible = screen.visibleFrame
+            let originX = visible.midX - (width / 2.0)
+            let topOffset: CGFloat = (panel != nil) ? 124 : 68
+            let originY = visible.maxY - topOffset
+            toast.setFrameOrigin(NSPoint(x: originX, y: originY))
+        }
+
+        toast.orderFrontRegardless()
+
+        toastDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0.5, durationSeconds)))
+            guard !Task.isCancelled else { return }
+            self?.toastPanel?.orderOut(nil)
+            self?.toastPanel = nil
+            self?.toastDismissTask = nil
+        }
+    }
+}
+
+private struct FloatingToastView: View {
+    let message: String
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+            Text(message)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .glassEffect(.regular, in: .capsule)
     }
 }
 
